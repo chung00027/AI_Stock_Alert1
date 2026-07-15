@@ -1,0 +1,934 @@
+/*****************************************************
+ * ============================================
+ * AI 自選股警示系統 - 完整優化版 (支援台美股雙機制)
+ * 版本：V2.8 (完整整合版)
+ * 最後更新：2026-07-15
+ * ============================================
+ * 檔案清單：
+ * 1. Config.gs
+ * 2. TimeManager.gs
+ * 3. APIManager.gs
+ * 4. StockAlertEngine.gs
+ * 5. Main.gs
+ * 6. Test.gs
+ * ============================================
+ *****************************************************/
+
+// ============================================================
+// 1. Config.gs - 系統設定檔
+// ============================================================
+
+// 🔐 API 憑證（已填入您原本的憑證）
+const FINMIND_TOKEN = 'eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiY2h1bmcwMDAyN0BnbWFpbC5jb20iLCJlbWFpbCI6ImNodW5nMDAwMjdAZ21haWwuY29tIiwidG9rZW5fdmVyc2lvbiI6MX0.95naOPACHVoySTEHuZV-nLPoDUBMzmdEyXxdIwY-DGs'; 
+const TELEGRAM_TOKEN = '8929248692:AAHX1nqnXfulM4kTX3s6zukx6aALAmFw31U'; 
+const TELEGRAM_CHAT_ID = '8795648828'; 
+
+// ⚙️ 系統參數
+const SYSTEM_CONFIG = {
+  checkIntervalMinutes: 5, 
+  batchSize: 10, 
+  cooldownMinutes: 30, 
+  historyDays: 90, 
+  cacheExpirySeconds: 300, 
+  maxApiCallsPerMinute: 25, 
+};
+
+// 📊 均線參數
+const MA_CONFIG = {
+  displayPeriods: [5, 20, 60], 
+  defaultPeriods: [5], 
+};
+
+// 🛡️ 防重複發送機制
+const DEDUPLICATION_CONFIG = {
+  enabled: true, 
+  statusColumn: '發送狀態', 
+  checkSameCondition: true, 
+  checkSameStock: true, 
+  resetDaily: true, 
+};
+
+// 📊 技術指標參數
+const TECHNICAL_CONFIG = {
+  kdPeriod: 9, 
+  kdOverbought: 80, 
+  kdOversold: 20, 
+  maBreakThreshold: 0.01, 
+};
+
+// 📊 預設自選股 (當找不到工作表時的備用清單)
+const DEFAULT_WATCHLIST = [
+  { market: '台股', stockId: '2330', name: '台積電' }, 
+  { market: '台股', stockId: '2317', name: '鴻海' }, 
+  { market: '台股', stockId: '2454', name: '聯發科' }, 
+  { market: '台股', stockId: '6505', name: '台塑化' }, 
+  { market: '台股', stockId: '6239', name: '力成' }, 
+  { market: '美股', stockId: 'AAPL', name: '蘋果' }, 
+  { market: '美股', stockId: 'TSLA', name: '特斯拉' }, 
+  { market: '美股', stockId: 'NVDA', name: '輝達' }, 
+  { market: '美股', stockId: 'AMD', name: '超微' }, 
+  { market: '美股', stockId: 'MSFT', name: '微軟' }, 
+];
+
+// 輔助函數
+function getFinMindToken() { return FINMIND_TOKEN; } 
+function getTelegramToken() { return TELEGRAM_TOKEN; } 
+function getTelegramChatId() { return TELEGRAM_CHAT_ID; } 
+function getSystemConfig() { return SYSTEM_CONFIG; } 
+function getDefaultWatchlist() { return DEFAULT_WATCHLIST; } 
+function getMAConfig() { return MA_CONFIG; } 
+function getDeduplicationConfig() { return DEDUPLICATION_CONFIG; } 
+function getTechnicalConfig() { return TECHNICAL_CONFIG; } 
+
+// 全域快取（避免單次執行中重複讀取試算表）
+var _cachedWatchlist = null;
+
+function getWatchlistFromSheet() {
+  if (_cachedWatchlist !== null) {
+    return _cachedWatchlist;
+  }
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+    var sheet = ss.getSheetByName('自選股設定'); 
+    if (!sheet) {
+      _cachedWatchlist = getDefaultWatchlist(); 
+      return _cachedWatchlist;
+    }
+    var data = sheet.getDataRange().getValues(); 
+    if (data.length < 2) {
+      _cachedWatchlist = getDefaultWatchlist(); 
+      return _cachedWatchlist;
+    }
+    var watchlist = []; 
+    for (var i = 1; i < data.length; i++) { 
+      var row = data[i]; 
+      if (!row[2] || row[2].toString().trim() === '') continue; 
+      var enabled = row[0] === true || row[0] === 'TRUE'; 
+      if (!enabled) continue; 
+      var maParam = row[7] ? row[7].toString().trim() : ''; 
+      var maPeriods; 
+      if (maParam) { 
+        maPeriods = maParam.split(',').map(Number).filter(function(n) { return n > 0; }); 
+      } else {
+        maPeriods = [5]; 
+      }
+      watchlist.push({ 
+        market: row[1]?.toString().trim() || '台股', 
+        stockId: row[2]?.toString().trim() || '', 
+        name: row[3] || row[2], 
+        breakPrice: parseFloat(row[4]) || 0, 
+        breakdownPrice: parseFloat(row[5]) || 0, 
+        volumeThreshold: parseFloat(row[6]) || 0, 
+        maPeriods: maPeriods, 
+        kdOverbought: parseFloat(row[8]) || 80, 
+        kdOversold: parseFloat(row[9]) || 20, 
+      });
+    }
+    _cachedWatchlist = watchlist;
+    return _cachedWatchlist; 
+  } catch (e) {
+    Logger.log('⚠️ 讀取工作表失敗，使用預設清單: ' + e); 
+    _cachedWatchlist = getDefaultWatchlist(); 
+    return _cachedWatchlist;
+  }
+}
+
+function getWatchlistByMarket() {
+  var watchlist = getWatchlistFromSheet(); 
+  var result = { 台股: [], 美股: [] }; 
+  watchlist.forEach(function(stock) { 
+    var market = stock.market || '台股'; 
+    if (result[market]) result[market].push(stock); 
+  });
+  return result; 
+}
+
+
+// ============================================================
+// 2. TimeManager.gs - 交易時間管理
+// ============================================================
+
+function isTaiwanTradingTime() {
+  var now = new Date(); 
+  var day = now.getDay(); 
+  var timeStr = getTimeString(now); 
+  if (day === 0 || day === 6) return false; 
+  return timeStr >= '09:00' && timeStr <= '13:30'; 
+}
+
+function isUSTradingTime() {
+  var now = new Date(); 
+  var day = now.getDay(); 
+  var timeStr = getTimeString(now); 
+  if (day === 0 || day === 6) return false; 
+  var isDST = isDaylightSaving(now); 
+  var openTime = isDST ? '21:30' : '22:30'; 
+  var closeTime = isDST ? '04:00' : '05:00'; 
+  if (openTime > closeTime) { 
+    return timeStr >= openTime || timeStr <= closeTime; 
+  } else {
+    return timeStr >= openTime && timeStr <= closeTime; 
+  }
+}
+
+function isDaylightSaving(date) {
+  var year = date.getFullYear(); 
+  var march = new Date(year, 2, 1); 
+  while (march.getDay() !== 0) march.setDate(march.getDate() + 1); 
+  march.setDate(march.getDate() + 7); 
+  var november = new Date(year, 10, 1); 
+  while (november.getDay() !== 0) november.setDate(november.getDate() + 1); 
+  var target = new Date(year, date.getMonth(), date.getDate()); 
+  return target >= march && target < november; 
+}
+
+function getTimeString(date) {
+  var hours = String(date.getHours()).padStart(2, '0'); 
+  var minutes = String(date.getMinutes()).padStart(2, '0'); 
+  return hours + ':' + minutes; 
+}
+
+function formatTime(date) {
+  return Utilities.formatDate(date, 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss'); 
+}
+
+function getCurrentMarket() {
+  if (isTaiwanTradingTime()) return '台股'; 
+  if (isUSTradingTime()) return '美股'; 
+  return '非交易時間'; 
+}
+
+function isTradingTime() {
+  return isTaiwanTradingTime() || isUSTradingTime(); 
+}
+
+function getTodayString(date) {
+  return Utilities.formatDate(date, Session.getScriptTimeZone(), 'yyyy-MM-dd'); 
+}
+
+
+// ============================================================
+// 3. APIManager.gs - API 管理與數據獲取
+// ============================================================
+
+var APIManager = function() {
+  this.cache = CacheService.getScriptCache(); 
+  this.callCount = 0; 
+  this.lastResetTime = Date.now(); 
+};
+
+APIManager.prototype.checkRateLimit = function() {
+  var now = Date.now(); 
+  var elapsed = (now - this.lastResetTime) / 60000; 
+  if (elapsed >= 1) { 
+    this.callCount = 0; 
+    this.lastResetTime = now; 
+  }
+  if (this.callCount >= SYSTEM_CONFIG.maxApiCallsPerMinute) { 
+    Logger.log('⏳ API 限流中，等待 10 秒...'); 
+    Utilities.sleep(10000); 
+    return this.checkRateLimit(); 
+  }
+  this.callCount++; 
+  return true; 
+};
+
+// 抓取台股歷史數據（FinMind）
+APIManager.prototype.fetchHistoricalData = function(stockId, days) {
+  days = days || SYSTEM_CONFIG.historyDays; 
+  var cacheKey = 'HIST_' + stockId + '_' + days; 
+  var cached = this.cache.get(cacheKey); 
+  if (cached) { 
+    try { return JSON.parse(cached); } catch (e) {} 
+  }
+  this.checkRateLimit(); 
+  var token = getFinMindToken(); 
+  if (!token || token === '請填入你的FinMind Token') { 
+    Logger.log('❌ 請先設定 FinMind Token'); 
+    return null; 
+  }
+  var endDate = new Date(); 
+  var startDate = new Date(); 
+  startDate.setDate(endDate.getDate() - days); 
+  var startStr = Utilities.formatDate(startDate, 'Asia/Taipei', 'yyyy-MM-dd'); 
+  var endStr = Utilities.formatDate(endDate, 'Asia/Taipei', 'yyyy-MM-dd'); 
+  try {
+    var url = 'https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=' + stockId + '&start_date=' + startStr + '&end_date=' + endStr + '&token=' + token; 
+    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true, timeout: 30 }); 
+    if (response.getResponseCode() === 200) { 
+      var json = JSON.parse(response.getContentText()); 
+      if (json && json.data && json.data.length > 0) { 
+        var parsed = this.parseHistoricalData(json.data); 
+        this.cache.put(cacheKey, JSON.stringify(parsed), SYSTEM_CONFIG.cacheExpirySeconds); 
+        return parsed; 
+      }
+    }
+    return null; 
+  } catch (err) {
+    Logger.log('❌ ' + stockId + ' 台股 API 錯誤: ' + err); 
+    return null; 
+  }
+};
+
+// 抓取美股歷史數據 (優先採用 Yahoo Finance，失敗則 Fallback 自動降級至 FinMind)
+APIManager.prototype.fetchUSHistoricalData = function(stockId, days) {
+  days = days || SYSTEM_CONFIG.historyDays;
+  var cacheKey = 'HIST_US_' + stockId + '_' + days;
+  var cached = this.cache.get(cacheKey);
+  if (cached) {
+    try { return JSON.parse(cached); } catch (e) {}
+  }
+  this.checkRateLimit();
+
+  // 1. 優先方案：使用 Yahoo Finance CSV API
+  var yahooData = this.fetchFromYahooFinance(stockId, days);
+  if (yahooData && yahooData.length > 0) {
+    this.cache.put(cacheKey, JSON.stringify(yahooData), SYSTEM_CONFIG.cacheExpirySeconds);
+    return yahooData;
+  }
+
+  // 2. 備份降級方案 (Fallback)：使用 FinMind USStockPrice Dataset
+  Logger.log('⚠️ ' + stockId + ' Yahoo Finance 抓取失敗，嘗試降級至 FinMind USStockPrice...');
+  var finmindData = this.fetchFromFinMindUS(stockId, days);
+  if (finmindData && finmindData.length > 0) {
+    this.cache.put(cacheKey, JSON.stringify(finmindData), SYSTEM_CONFIG.cacheExpirySeconds);
+    return finmindData;
+  }
+
+  Logger.log('❌ 讀取美股歷史數據完全失敗: ' + stockId);
+  return null;
+};
+
+// 子功能：從 Yahoo Finance 下載並解析 CSV
+APIManager.prototype.fetchFromYahooFinance = function(stockId, days) {
+  try {
+    var now = new Date();
+    var startDate = new Date();
+    startDate.setDate(now.getDate() - days);
+
+    var period1 = Math.floor(startDate.getTime() / 1000);
+    var period2 = Math.floor(now.getTime() / 1000);
+
+    var url = 'https://query1.finance.yahoo.com/v7/finance/download/' + encodeURIComponent(stockId) + 
+              '?period1=' + period1 + '&period2=' + period2 + '&interval=1d&events=history&includeAdjustedClose=true';
+
+    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true, timeout: 30 });
+    if (response.getResponseCode() === 200) {
+      var csvText = response.getContentText();
+      return this.parseYahooCSV(csvText);
+    }
+    return null;
+  } catch (err) {
+    Logger.log('❌ Yahoo API 連線異常: ' + err);
+    return null;
+  }
+};
+
+// 子功能：解析 Yahoo CSV 格式
+APIManager.prototype.parseYahooCSV = function(csvText) {
+  var result = [];
+  var lines = csvText.split('\n');
+  if (lines.length <= 1) return result;
+
+  for (var i = 1; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line) continue;
+    var cols = line.split(',');
+    if (cols.length < 7 || cols.includes('null')) continue;
+
+    result.push({
+      date: cols[0],
+      open: Number(cols[1]) || 0,
+      high: Number(cols[2]) || 0,
+      low: Number(cols[3]) || 0,
+      close: Number(cols[5]) || 0, // 採用 Adj Close 修正股利/分割誤差
+      volume: Number(cols[6]) || 0
+    });
+  }
+  result.sort(function(a, b) { return new Date(a.date) - new Date(b.date); });
+  return result;
+};
+
+// 子功能：從 FinMind 獲取美股資料
+APIManager.prototype.fetchFromFinMindUS = function(stockId, days) {
+  var token = getFinMindToken();
+  if (!token || token === '請填入你的FinMind Token') return null;
+
+  var endDate = new Date();
+  var startDate = new Date();
+  startDate.setDate(endDate.getDate() - days);
+  var startStr = Utilities.formatDate(startDate, 'Asia/Taipei', 'yyyy-MM-dd');
+  var endStr = Utilities.formatDate(endDate, 'Asia/Taipei', 'yyyy-MM-dd');
+
+  try {
+    var url = 'https://api.finmindtrade.com/api/v4/data?dataset=USStockPrice&data_id=' + stockId + '&start_date=' + startStr + '&end_date=' + endStr + '&token=' + token;
+    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true, timeout: 30 });
+    if (response.getResponseCode() === 200) {
+      var json = JSON.parse(response.getContentText());
+      if (json && json.data && json.data.length > 0) {
+        return this.parseHistoricalData(json.data);
+      }
+    }
+    return null;
+  } catch (err) {
+    Logger.log('❌ FinMind 美股 API 錯誤: ' + err);
+    return null;
+  }
+};
+
+// 批次下載處理（自動分流台美股）
+APIManager.prototype.fetchBatchHistoricalData = function(stockBatch, days) {
+  days = days || SYSTEM_CONFIG.historyDays; 
+  var results = {}; 
+  var self = this;
+  
+  stockBatch.forEach(function(stock) {
+    var stockId = stock.stockId;
+    var market = stock.market || '台股';
+    var cacheKey = (market === '美股' ? 'HIST_US_' : 'HIST_') + stockId + '_' + days;
+    var cached = self.cache.get(cacheKey);
+    if (cached) {
+      try { results[stockId] = JSON.parse(cached); return; } catch (e) {}
+    }
+    
+    self.checkRateLimit();
+    var data = null;
+    if (market === '美股') {
+      data = self.fetchUSHistoricalData(stockId, days);
+    } else {
+      data = self.fetchHistoricalData(stockId, days);
+    }
+    results[stockId] = data || [];
+  });
+  
+  return results; 
+};
+
+APIManager.prototype.parseHistoricalData = function(data) {
+  var result = []; 
+  for (var i = 0; i < data.length; i++) { 
+    var item = data[i]; 
+    result.push({ 
+      date: item.date, 
+      open: Number(item.open) || 0, 
+      high: Number(item.max) || Number(item.high) || 0, 
+      low: Number(item.min) || Number(item.low) || 0, 
+      close: Number(item.close) || 0, 
+      volume: Number(item.Trading_Volume) || Number(item.volume) || 0 
+    });
+  }
+  result.sort(function(a, b) { return new Date(a.date) - new Date(b.date); }); 
+  return result; 
+};
+
+APIManager.prototype.calculateMA = function(prices, period) {
+  if (!prices || prices.length < period) return 0; 
+  var recent = prices.slice(-period); 
+  var sum = 0; 
+  for (var i = 0; i < recent.length; i++) sum += recent[i]; 
+  return Math.round((sum / period) * 100) / 100; 
+};
+
+APIManager.prototype.getMATrend = function(data, period) {
+  if (!data || data.length < period + 1) return '資料不足'; 
+  var closes = data.map(function(d) { return d.close; }); 
+  var currentMA = this.calculateMA(closes, period); 
+  var prevMA = this.calculateMA(closes.slice(0, -1), period); 
+  if (currentMA > prevMA) return '往上 ↑'; 
+  if (currentMA < prevMA) return '往下 ↓'; 
+  return '持平 →'; 
+};
+
+APIManager.prototype.calculateKD = function(data, period) {
+  period = period || 9; 
+  if (!data || data.length < period) { 
+    return { k: 0, d: 0, kdTrend: '資料不足' }; 
+  }
+  var highs = data.map(function(d) { return d.high; }); 
+  var lows = data.map(function(d) { return d.low; }); 
+  var closes = data.map(function(d) { return d.close; }); 
+  var kValues = [], dValues = []; 
+  for (var i = period - 1; i < data.length; i++) { 
+    var start = i - period + 1; 
+    var highMax = Math.max.apply(null, highs.slice(start, i + 1)); 
+    var lowMin = Math.min.apply(null, lows.slice(start, i + 1)); 
+    var close = closes[i]; 
+    var rsv = highMax === lowMin ? 50 : (close - lowMin) / (highMax - lowMin) * 100; 
+    if (kValues.length === 0) { 
+      kValues.push(rsv); 
+      dValues.push(rsv); 
+    } else {
+      var k = (2/3) * kValues[kValues.length - 1] + (1/3) * rsv; 
+      var d = (2/3) * dValues[dValues.length - 1] + (1/3) * k; 
+      kValues.push(Math.round(k * 100) / 100); 
+      dValues.push(Math.round(d * 100) / 100); 
+    }
+  }
+  var k = kValues[kValues.length - 1] || 0; 
+  var d = dValues[dValues.length - 1] || 0; 
+  var kdTrend = '持平'; 
+  if (kValues.length >= 3) { 
+    var lastK = kValues[kValues.length - 1]; 
+    var prevK = kValues[kValues.length - 2]; 
+    var lastD = dValues[dValues.length - 1]; 
+    var prevD = dValues[dValues.length - 2]; 
+    if (prevK <= prevD && lastK > lastD) kdTrend = '黃金交叉 ✅'; 
+    else if (prevK >= prevD && lastK < lastD) kdTrend = '死亡交叉 ❌'; 
+    else if (lastK > prevK) kdTrend = 'K值上升 ↑'; 
+    else if (lastK < prevK) kdTrend = 'K值下降 ↓'; 
+  }
+  return { k: Math.round(k * 100) / 100, d: Math.round(d * 100) / 100, kdTrend: kdTrend }; 
+};
+
+
+// ============================================================
+// 4. StockAlertEngine.gs - 核心判斷引擎
+// ============================================================
+
+var StockAlertEngine = function() {
+  this.apiManager = new APIManager(); 
+  this.cache = CacheService.getScriptCache(); 
+  this.alerts = []; 
+};
+
+StockAlertEngine.prototype.isAlreadySent = function(stockId, condition, dateStr) {
+  var dedupConfig = getDeduplicationConfig(); 
+  if (!dedupConfig || !dedupConfig.enabled) return false; 
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+    var sheet = ss.getSheetByName('觸發記錄'); 
+    if (!sheet) return false; 
+    var data = sheet.getDataRange().getValues(); 
+    if (data.length < 2) return false; 
+    var headers = data[0]; 
+    var statusColIndex = -1, stockColIndex = -1, conditionColIndex = -1, dateColIndex = -1; 
+    for (var i = 0; i < headers.length; i++) { 
+      if (headers[i] === '發送狀態') statusColIndex = i; 
+      if (headers[i] === '股票代號') stockColIndex = i; 
+      if (headers[i] === '觸發條件') conditionColIndex = i; 
+      if (headers[i] === '日期') dateColIndex = i; 
+    }
+    if (statusColIndex === -1 || stockColIndex === -1) return false; 
+    
+    for (var j = 1; j < data.length; j++) { 
+      var row = data[j]; 
+      var rowDate = row[dateColIndex]; 
+      var rowDateStr = rowDate instanceof Date ? getTodayString(rowDate) : rowDate.toString().trim();
+      var rowStock = row[stockColIndex] ? row[stockColIndex].toString().trim() : ''; 
+      var rowCondition = row[conditionColIndex] ? row[conditionColIndex].toString().trim() : ''; 
+      var status = row[statusColIndex] ? row[statusColIndex].toString().trim() : ''; 
+      
+      if (rowDateStr === dateStr && rowStock === stockId && status === '已發送') { 
+        if (dedupConfig.checkSameCondition && rowCondition === condition) return true; 
+        if (!dedupConfig.checkSameCondition) return true; 
+      }
+    }
+  } catch (e) {
+    Logger.log('⚠️ 防重複檢查失敗: ' + e); 
+  }
+  return false; 
+};
+
+StockAlertEngine.prototype.markAsSent = function(stockId, condition, dateStr) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+    var sheet = ss.getSheetByName('觸發記錄'); 
+    if (!sheet) return; 
+    var data = sheet.getDataRange().getValues(); 
+    if (data.length < 2) return; 
+    var headers = data[0]; 
+    var statusColIndex = -1, stockColIndex = -1, conditionColIndex = -1, dateColIndex = -1; 
+    for (var i = 0; i < headers.length; i++) { 
+      if (headers[i] === '發送狀態') statusColIndex = i; 
+      if (headers[i] === '股票代號') stockColIndex = i; 
+      if (headers[i] === '觸發條件') conditionColIndex = i; 
+      if (headers[i] === '日期') dateColIndex = i; 
+    }
+    if (statusColIndex === -1) return; 
+    for (var j = data.length - 1; j >= 1; j--) { 
+      var row = data[j]; 
+      var rowDate = row[dateColIndex]; 
+      var rowDateStr = rowDate instanceof Date ? getTodayString(rowDate) : rowDate.toString().trim();
+      var rowStock = row[stockColIndex] ? row[stockColIndex].toString().trim() : ''; 
+      var rowCondition = row[conditionColIndex] ? row[conditionColIndex].toString().trim() : ''; 
+      var status = row[statusColIndex] ? row[statusColIndex].toString().trim() : ''; 
+      if (rowDateStr === dateStr && rowStock === stockId && rowCondition === condition && status === '') { 
+        sheet.getRange(j + 1, statusColIndex + 1).setValue('已發送'); 
+        Logger.log('✅ 標記已發送: ' + stockId + ' - ' + condition); 
+        return; 
+      }
+    }
+  } catch (e) {
+    Logger.log('⚠️ 標記失敗: ' + e); 
+  }
+};
+
+StockAlertEngine.prototype.runFullCheck = function() {
+  var market = getCurrentMarket(); 
+  if (market === '非交易時間') { 
+    Logger.log('⏰ 非交易時間，跳過檢查'); 
+    return []; 
+  }
+  Logger.log('📊 開始檢查 ' + market + ' 市場'); 
+  var watchlistByMarket = getWatchlistByMarket(); 
+  var watchlist = watchlistByMarket[market] || []; 
+  if (watchlist.length === 0) { 
+    Logger.log('⚠️ ' + market + ' 自選股清單為空'); 
+    return []; 
+  }
+  
+  var batchSize = SYSTEM_CONFIG.batchSize || 10; 
+  var batchIndex = this.getCurrentBatchIndex(market, watchlist.length, batchSize); 
+  var startIndex = batchIndex * batchSize; 
+  var endIndex = Math.min(startIndex + batchSize, watchlist.length); 
+  var batch = watchlist.slice(startIndex, endIndex); 
+  Logger.log('📋 批次 ' + (batchIndex + 1) + '/' + Math.ceil(watchlist.length / batchSize)); 
+  
+  // 修正：帶入整個含有 market 資料的批次物件
+  var historicalData = this.apiManager.fetchBatchHistoricalData(batch);
+  this.alerts = []; 
+  var self = this;
+  
+  batch.forEach(function(stock) { 
+    var history = historicalData[stock.stockId]; 
+    if (!history || history.length < 10) { 
+      Logger.log('⚠️ ' + stock.stockId + ' 數據不足'); 
+      return;
+    }
+    var alert = self.checkStock(stock, history); 
+    if (alert) self.alerts.push(alert); 
+  });
+  
+  if (this.alerts.length > 0) { 
+    Logger.log('🔔 發現 ' + this.alerts.length + ' 個警示'); 
+    this.sendAlerts(this.alerts); 
+    this.logAlerts(this.alerts); 
+  } else {
+    Logger.log('✅ 無警示'); 
+  }
+  this.saveBatchIndex(market, (batchIndex + 1) % Math.ceil(watchlist.length / batchSize)); 
+  return this.alerts; 
+};
+
+StockAlertEngine.prototype.getCurrentBatchIndex = function(market, total, batchSize) {
+  var key = 'BATCH_INDEX_' + market; 
+  var cached = this.cache.get(key); 
+  if (cached) { 
+    try {
+      var index = parseInt(cached); 
+      if (index < Math.ceil(total / batchSize)) return index; 
+    } catch (e) {}
+  }
+  return 0; 
+};
+
+StockAlertEngine.prototype.saveBatchIndex = function(market, index) {
+  var key = 'BATCH_INDEX_' + market; 
+  this.cache.put(key, String(index), 3600); 
+};
+
+StockAlertEngine.prototype.checkStock = function(stock, history) {
+  var latest = history[history.length - 1]; 
+  if (!latest) return null; 
+  var self = this; 
+  var closes = history.map(function(h) { return h.close; }); 
+  var displayPeriods = [5, 20, 60]; 
+  var maValues = {}, maTrends = {}; 
+  displayPeriods.forEach(function(period) { 
+    maValues[period] = self.apiManager.calculateMA(closes, period); 
+    maTrends[period] = self.apiManager.getMATrend(history, period); 
+  });
+  var kdResult = self.apiManager.calculateKD(history); 
+  var triggerPeriods = stock.maPeriods || [5]; 
+  var triggerCondition = ''; 
+  var prevClose = history.length >= 2 ? history[history.length - 2].close : 0; 
+  
+  for (var i = 0; i < triggerPeriods.length; i++) { 
+    var period = triggerPeriods[i]; 
+    var ma = maValues[period] || 0; 
+    if (ma > 0 && prevClose > 0) { 
+      if (latest.close > ma && prevClose <= ma) { 
+        triggerCondition = '站上MA' + period; 
+        break; 
+      }
+      if (latest.close < ma && prevClose >= ma) { 
+        triggerCondition = '跌破MA' + period; 
+        break; 
+      }
+    }
+  }
+  
+  // 自定義價格監控
+  if (!triggerCondition && stock.breakPrice > 0 && latest.close > stock.breakPrice && prevClose <= stock.breakPrice) {
+    triggerCondition = '突破壓力價 ' + stock.breakPrice;
+  }
+  if (!triggerCondition && stock.breakdownPrice > 0 && latest.close < stock.breakdownPrice && prevClose >= stock.breakdownPrice) {
+    triggerCondition = '跌破支撐價 ' + stock.breakdownPrice;
+  }
+  
+  if (!triggerCondition) return null; 
+  
+  var todayStr = getTodayString(new Date()); 
+  var dedupConfig = getDeduplicationConfig(); 
+  if (dedupConfig && dedupConfig.enabled) { 
+    if (this.isAlreadySent(stock.stockId, triggerCondition, todayStr)) { 
+      return null; 
+    }
+  }
+  
+  var cooldownKey = 'COOLDOWN_' + stock.stockId; 
+  var lastSent = this.cache.get(cooldownKey); 
+  if (lastSent) { 
+    try {
+      var lastData = JSON.parse(lastSent); 
+      var elapsed = (Date.now() - lastData.timestamp) / 60000; 
+      if (elapsed < SYSTEM_CONFIG.cooldownMinutes) return null; 
+    } catch (e) {}
+  }
+  this.cache.put(cooldownKey, JSON.stringify({ timestamp: Date.now(), condition: triggerCondition }), SYSTEM_CONFIG.cooldownMinutes * 60); 
+  
+  this.logTriggerToSheet(stock, triggerCondition, latest, maValues, maTrends, kdResult); 
+  var maMessages = []; 
+  displayPeriods.forEach(function(period) { 
+    var maVal = maValues[period] || 0; 
+    var maTrend = maTrends[period] || '持平'; 
+    var arrow = maTrend.includes('往上') ? '📈' : (maTrend.includes('往下') ? '📉' : '➡️'); 
+    maMessages.push('MA' + period + ': ' + maVal.toFixed(2) + ' (' + arrow + ' ' + maTrend + ')'); 
+  });
+  var kdInfo = { 
+    k: kdResult.k || 0, d: kdResult.d || 0, kdTrend: kdResult.kdTrend || '持平', 
+    isOverbought: kdResult.k > (stock.kdOverbought || 80), 
+    isOversold: kdResult.k < (stock.kdOversold || 20), 
+    overbought: stock.kdOverbought || 80, oversold: stock.kdOversold || 20, 
+  };
+  return {
+    stockId: stock.stockId, name: stock.name || stock.stockId, 
+    price: latest.close, volume: latest.volume, 
+    triggerCondition: triggerCondition, maMessages: maMessages, 
+    maValues: maValues, maTrends: maTrends, kdInfo: kdInfo, 
+    timestamp: new Date().toISOString() 
+  };
+};
+
+StockAlertEngine.prototype.logTriggerToSheet = function(stock, condition, latest, maValues, maTrends, kdResult) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+    var sheet = ss.getSheetByName('觸發記錄'); 
+    var headers = ['日期', '時間', '股票代號', '股票名稱', '價格', '成交量', '觸發條件', 'MA5', 'MA5趨勢', 'MA20', 'MA20趨勢', 'MA60', 'MA60趨勢', 'K值', 'D值', 'KD趨勢', '發送狀態']; 
+    if (!sheet) { 
+      sheet = ss.insertSheet('觸發記錄'); 
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold'); 
+    }
+    var now = new Date(); 
+    var row = [ 
+      getTodayString(now), getTimeString(now), stock.stockId, stock.name || stock.stockId, 
+      latest.close || 0, latest.volume || 0, condition, 
+      maValues[5] || 0, maTrends[5] || '持平', 
+      maValues[20] || 0, maTrends[20] || '持平', 
+      maValues[60] || 0, maTrends[60] || '持平', 
+      kdResult.k || 0, kdResult.d || 0, kdResult.kdTrend || '持平', '' 
+    ];
+    sheet.appendRow(row); 
+  } catch (e) {
+    Logger.log('⚠️ 記錄觸發失敗: ' + e); 
+  }
+};
+
+StockAlertEngine.prototype.sendAlerts = function(alerts) {
+  var self = this; 
+  var todayStr = getTodayString(new Date()); 
+  alerts.forEach(function(alert) { 
+    var message = buildNotificationMessage(alert); 
+    var success = sendTelegramMessage(message); 
+    if (success) { 
+      self.markAsSent(alert.stockId, alert.triggerCondition, todayStr); 
+    }
+  });
+};
+
+StockAlertEngine.prototype.logAlerts = function(alerts) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+    var sheet = ss.getSheetByName('歷史通知'); 
+    if (!sheet) { 
+      sheet = ss.insertSheet('歷史通知'); 
+      var headers = ['時間', '股票代號', '股票名稱', '價格', '觸發條件', 'KD_K', 'KD_D']; 
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold'); 
+    }
+    var rows = []; 
+    alerts.forEach(function(alert) { 
+      rows.push([formatTime(new Date()), alert.stockId, alert.name, alert.price, alert.triggerCondition, alert.kdInfo?.k || '', alert.kdInfo?.d || '']); 
+    });
+    if (rows.length > 0) { 
+      sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows); 
+    }
+  } catch (e) {
+    Logger.log('⚠️ 記錄歷史失敗: ' + e); 
+  }
+};
+
+
+// ============================================================
+// 5. Main.gs - 排程設定與手動進入點
+// ============================================================
+
+function manualCheck() {
+  Logger.log('🔍 手動檢查開始...'); 
+  try {
+    var engine = new StockAlertEngine(); 
+    var alerts = engine.runFullCheck(); 
+    Logger.log('✅ 手動檢查完成，' + alerts.length + ' 個警示'); 
+    return alerts;
+  } catch (err) {
+    Logger.log('❌ 手動檢查失敗: ' + err); 
+    return [];
+  }
+}
+
+function scheduledCheck() {
+  try {
+    var engine = new StockAlertEngine(); 
+    engine.runFullCheck(); 
+  } catch (err) {
+    Logger.log('❌ 定時檢查失敗: ' + err); 
+  }
+}
+
+function setupTrigger() {
+  var triggers = ScriptApp.getProjectTriggers(); 
+  for (var i = 0; i < triggers.length; i++) { 
+    if (triggers[i].getHandlerFunction() === 'scheduledCheck') { 
+      ScriptApp.deleteTrigger(triggers[i]); 
+    }
+  }
+  ScriptApp.newTrigger('scheduledCheck').timeBased().everyMinutes(5).create(); 
+  SpreadsheetApp.getActiveSpreadsheet().toast('✅ 觸發器已設定！每 5 分鐘自動檢查一次市場。', '成功', 3); 
+}
+
+function createAlertSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(); 
+  var sheet = ss.getSheetByName('自選股設定'); 
+  if (!sheet) { sheet = ss.insertSheet('自選股設定'); } else { sheet.clear(); } 
+  
+  var headers = ['啟用', '市場', '股票代號', '股票名稱', '突破價格', '跌破價格', '成交量門檻', '均線參數', 'KD高檔', 'KD低檔']; 
+  var headerRange = sheet.getRange(1, 1, 1, headers.length); 
+  headerRange.setValues([headers]).setFontWeight('bold').setBackground('#f0f0f0').setHorizontalAlignment('center'); 
+  
+  var columnWidths = [80, 80, 120, 120, 100, 100, 120, 120, 80, 80]; 
+  for (var i = 0; i < columnWidths.length; i++) sheet.setColumnWidth(i + 1, columnWidths[i]); 
+  sheet.setFrozenRows(1); 
+  
+  var samples = [ 
+    ['台股', '2330', '台積電', 1000, 900, 50000, '5,20,60', 80, 20], 
+    ['台股', '2317', '鴻海', 200, 180, 30000, '5,20,60', 80, 20], 
+    ['台股', '2454', '聯發科', 1500, 1300, 10000, '5,20,60', 80, 20], 
+    ['美股', 'AAPL', '蘋果', 250, 220, 1000000, '5,20,60', 80, 20], 
+    ['美股', 'TSLA', '特斯拉', 300, 270, 500000, '5,20,60', 80, 20], 
+    ['美股', 'NVDA', '輝達', 150, 130, 800000, '5,20,60', 80, 20]
+  ];
+  if (samples.length > 0) { 
+    sheet.getRange(2, 2, samples.length, samples[0].length).setValues(samples); 
+  }
+  
+  for (var j = 2; j <= 7; j++) { 
+    var cell = sheet.getRange(j, 1); 
+    cell.insertCheckboxes(); 
+    cell.setValue(true); 
+  }
+  sheet.getRange(2, 1, 10, 1).setHorizontalAlignment('center'); 
+  ss.toast('✅ 自選股設定工作表初始化成功！', '成功', 3); 
+}
+
+
+// ============================================================
+// 6. Telegram 模組與系統全面自我測試 (Test.gs / Notification)
+// ============================================================
+
+function sendTelegramMessage(text) {
+  var token = getTelegramToken(); 
+  var chatId = getTelegramChatId(); 
+  if (!token || token.includes('Bot Token') || !chatId) {
+    Logger.log('⚠️ Telegram 設定有誤，跳過發送');
+    return false;
+  }
+  try {
+    var url = 'https://api.telegram.org/bot' + token + '/sendMessage'; 
+    var payload = {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify({
+        chat_id: chatId,
+        text: text,
+        parse_mode: 'HTML' 
+      }),
+      muteHttpExceptions: true
+    };
+    var response = UrlFetchApp.fetch(url, payload);
+    return response.getResponseCode() === 200;
+  } catch (e) {
+    Logger.log('❌ TG 發送連線異常: ' + e);
+    return false;
+  }
+}
+
+function buildNotificationMessage(alert) {
+  var lines = [
+    '🔔 <b>【AI自選股警報】</b> 🔔',
+    '━━━━━━━━━━━━━━━━',
+    '📈 <b>股票：</b>' + alert.name + ' (' + alert.stockId + ')',
+    '💰 <b>當前價格：</b>' + alert.price.toFixed(2),
+    '📢 <b>觸發訊號：</b><b>' + alert.triggerCondition + '</b>',
+    '━━━━━━━━━━━━━━━━',
+    '📊 <b>均線狀態：</b>'
+  ];
+  alert.maMessages.forEach(function(msg) {
+    lines.push('  • ' + msg);
+  });
+  lines.push('━━━━━━━━━━━━━━━━');
+  lines.push('🎯 <b>KD指標值：</b>');
+  lines.push('  • K值: ' + alert.kdInfo.k.toFixed(2) + ' | D值: ' + alert.kdInfo.d.toFixed(2));
+  lines.push('  • 狀態: ' + alert.kdInfo.kdTrend);
+  if (alert.kdInfo.isOverbought) lines.push('  • ⚠️ <i>提示：處於超買區(K > ' + alert.kdInfo.overbought + ')</i>');
+  if (alert.kdInfo.isOversold) lines.push('  • ⚠️ <i>提示：處於超賣區(K < ' + alert.kdInfo.oversold + ')</i>');
+  lines.push('━━━━━━━━━━━━━━━━');
+  lines.push('🕐 <b>檢查時間：</b>' + formatTime(new Date()));
+  return lines.join('\n');
+}
+
+function runAllTests() {
+  Logger.log('🧪 開始執行系統全面自我測試...');
+  var logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('測試日誌');
+  if (!logSheet) {
+    logSheet = SpreadsheetApp.getActiveSpreadsheet().insertSheet('測試日誌');
+    logSheet.appendRow(['測試時間', '測試項目', '結果', '訊息']);
+  }
+  
+  var appendLog = function(item, result, msg) {
+    logSheet.appendRow([formatTime(new Date()), item, result, msg]);
+    Logger.log('[' + result + '] ' + item + ': ' + msg);
+  };
+  
+  // 1. 測試 TG 通知
+  var tgSuccess = sendTelegramMessage('🤖 <b>自選股雙市場警示系統測試</b>\n\n台美股優化部署成功！正在全面監控中...');
+  appendLog('Telegram 連線', tgSuccess ? 'PASS' : 'FAIL', tgSuccess ? '測試訊息發送成功' : '請檢查 Token 與 Chat ID');
+  
+  // 2. 測試台股 API
+  try {
+    var api = new APIManager();
+    var testData = api.fetchHistoricalData('2330', 30);
+    appendLog('台股 API 測試', (testData && testData.length > 0) ? 'PASS' : 'FAIL', (testData && testData.length > 0) ? '成功獲取台積電歷史數據' : '無法獲取資料');
+  } catch(e) {
+    appendLog('台股 API 測試', 'ERROR', e.toString());
+  }
+  
+  // 3. 測試美股 Yahoo Finance / Fallback API
+  try {
+    var api = new APIManager();
+    var testDataUS = api.fetchUSHistoricalData('AAPL', 30);
+    appendLog('美股 API 測試', (testDataUS && testDataUS.length > 0) ? 'PASS' : 'FAIL', (testDataUS && testDataUS.length > 0) ? '成功獲取蘋果(AAPL)歷史數據共 ' + testDataUS.length + ' 筆' : '無法獲取美股資料');
+  } catch(e) {
+    appendLog('美股 API 測試', 'ERROR', e.toString());
+  }
+  
+  Logger.log('🧪 全面測試結束，請至試算表「測試日誌」查看報告。');
+}
